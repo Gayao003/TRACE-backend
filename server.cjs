@@ -9,8 +9,89 @@ const crypto = require("crypto");
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
 const API_TOKEN = (process.env.API_TOKEN || "").trim();
+const FIREBASE_PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || "velox-visa").trim();
 const VELOXHQ_API_URL = (process.env.VELOXHQ_API_URL || "").trim().replace(/\/+$/, "");
 const VELOXHQ_API_TOKEN = (process.env.VELOXHQ_API_TOKEN || "").trim();
+
+const FIREBASE_JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+let cachedJwks = { keys: [], expiresAt: 0 };
+
+async function getFirebasePublicKeys() {
+  if (cachedJwks.keys.length > 0 && Date.now() < cachedJwks.expiresAt) {
+    return cachedJwks.keys;
+  }
+
+  const response = await fetch(FIREBASE_JWKS_URL);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch Firebase public keys (HTTP ${response.status})`);
+  }
+
+  const data = await response.json();
+  const cacheControl = response.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+
+  cachedJwks = {
+    keys: Array.isArray(data.keys) ? data.keys : [],
+    expiresAt: Date.now() + maxAgeSec * 1000
+  };
+  return cachedJwks.keys;
+}
+
+function decodeBase64UrlJson(segment) {
+  const padded = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const json = Buffer.from(padded, "base64").toString("utf8");
+  return JSON.parse(json);
+}
+
+async function verifyFirebaseIdToken(idToken) {
+  if (!FIREBASE_PROJECT_ID || typeof idToken !== "string") {
+    return null;
+  }
+
+  const parts = idToken.split(".");
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  const payload = decodeBase64UrlJson(payloadB64);
+
+  if (header.alg !== "RS256" || !header.kid) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+
+  if (
+    payload.aud !== FIREBASE_PROJECT_ID ||
+    payload.iss !== expectedIssuer ||
+    typeof payload.sub !== "string" ||
+    payload.sub.length === 0 ||
+    typeof payload.exp !== "number" ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== "number" ||
+    payload.iat > nowSec + 300
+  ) {
+    return null;
+  }
+
+  const keys = await getFirebasePublicKeys();
+  const jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) return null;
+
+  const publicKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+
+  const sig = Buffer.from(
+    signatureB64.replace(/-/g, "+").replace(/_/g, "/"),
+    "base64"
+  );
+
+  const isValid = verifier.verify(publicKey, sig);
+  return isValid ? payload : null;
+}
 
 const allowedOrigins = Array.from(
   new Set(
@@ -32,6 +113,13 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "x-api-key"]
 }));
 
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
+
 app.use(express.json());
 
 function safeTokenMatch(candidate, expected) {
@@ -41,9 +129,7 @@ function safeTokenMatch(candidate, expected) {
   return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(expected));
 }
 
-function requireApiToken(req, res, next) {
-  if (!API_TOKEN) return next();
-
+async function requireApiToken(req, res, next) {
   const authHeader = req.headers.authorization || "";
   const bearerToken = authHeader.startsWith("Bearer ")
     ? authHeader.slice(7).trim()
@@ -53,13 +139,27 @@ function requireApiToken(req, res, next) {
       ? req.headers["x-api-key"].trim()
       : "";
 
-  if (safeTokenMatch(bearerToken, API_TOKEN) || safeTokenMatch(headerKey, API_TOKEN)) {
+  // 1. Optional server-to-server API_TOKEN check (if configured)
+  if (API_TOKEN && (safeTokenMatch(bearerToken, API_TOKEN) || safeTokenMatch(headerKey, API_TOKEN))) {
     return next();
+  }
+
+  // 2. Firebase ID Token verification for logged-in web users
+  if (bearerToken) {
+    try {
+      const decoded = await verifyFirebaseIdToken(bearerToken);
+      if (decoded) {
+        req.user = decoded;
+        return next();
+      }
+    } catch (err) {
+      console.error("Auth verification error:", err.message);
+    }
   }
 
   return res.status(401).json({
     success: false,
-    message: "Unauthorized: invalid or missing API token."
+    message: "Unauthorized: valid login session required."
   });
 }
 
