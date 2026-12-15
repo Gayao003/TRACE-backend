@@ -4,23 +4,90 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const sql = require("mssql");
+const crypto = require("crypto");
 
 const app = express();
-const PORT = 3001;
+const PORT = Number(process.env.PORT) || 3001;
+const API_TOKEN = (process.env.API_TOKEN || "").trim();
+const VELOXHQ_API_URL = (process.env.VELOXHQ_API_URL || "").trim().replace(/\/+$/, "");
+const VELOXHQ_API_TOKEN = (process.env.VELOXHQ_API_TOKEN || "").trim();
+
+const allowedOrigins = Array.from(
+  new Set(
+    [
+      process.env.FRONTEND_ORIGIN,
+      "https://trace-centro.vercel.app",
+      "http://localhost:5173",
+      "http://localhost:5174",
+      "http://localhost:5175",
+      "http://127.0.0.1:5173",
+      "http://127.0.0.1:5174",
+      "http://127.0.0.1:5175"
+    ].filter(Boolean)
+  )
+);
 
 app.use(cors({
-  origin: [
-    "http://localhost:5173",
-    "https://trace-centro.vercel.app",
-    "http://localhost:5174",
-    "http://localhost:5175",
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:5174",
-    "http://127.0.0.1:5175"
-  ]
+  origin: allowedOrigins,
+  allowedHeaders: ["Content-Type", "Authorization", "x-api-key"]
 }));
 
 app.use(express.json());
+
+function safeTokenMatch(candidate, expected) {
+  if (typeof candidate !== "string" || candidate.length !== expected.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(expected));
+}
+
+function requireApiToken(req, res, next) {
+  if (!API_TOKEN) return next();
+
+  const authHeader = req.headers.authorization || "";
+  const bearerToken = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  const headerKey =
+    typeof req.headers["x-api-key"] === "string"
+      ? req.headers["x-api-key"].trim()
+      : "";
+
+  if (safeTokenMatch(bearerToken, API_TOKEN) || safeTokenMatch(headerKey, API_TOKEN)) {
+    return next();
+  }
+
+  return res.status(401).json({
+    success: false,
+    message: "Unauthorized: invalid or missing API token."
+  });
+}
+
+async function forwardToVeloxApi(path, { method = "GET", body } = {}) {
+  const headers = {};
+  if (VELOXHQ_API_TOKEN) {
+    headers["x-api-key"] = VELOXHQ_API_TOKEN;
+  }
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const response = await fetch(`${VELOXHQ_API_URL}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined
+  });
+
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = { success: false, message: text || `Upstream HTTP ${response.status}` };
+  }
+
+  return { status: response.status, data };
+}
 
 // VeloxHQ database configuration
 const veloxDbConfig = {
@@ -89,8 +156,13 @@ app.get("/api/health", (req, res) => {
 });
 
 // VeloxHQ database connection test
-app.get("/api/velox-health", async (req, res) => {
+app.get("/api/velox-health", requireApiToken, async (req, res) => {
   try {
+    if (VELOXHQ_API_URL) {
+      const upstream = await forwardToVeloxApi("/api/velox-health");
+      return res.status(upstream.status).json(upstream.data);
+    }
+
     const pool = await getVeloxPool();
 
     const result = await pool.request().query(`
@@ -117,9 +189,51 @@ app.get("/api/velox-health", async (req, res) => {
   }
 });
 
-// Stations API
-app.get("/api/stations", async (req, res) => {
+// Connection check matching /api/test-connection format
+app.get("/api/test-connection", requireApiToken, async (req, res) => {
   try {
+    if (VELOXHQ_API_URL) {
+      const upstream = await forwardToVeloxApi("/api/velox-health");
+      return res.status(upstream.status).json(
+        upstream.data?.success
+          ? { success: true, data: [upstream.data.database] }
+          : upstream.data
+      );
+    }
+
+    const pool = await getVeloxPool();
+
+    const result = await pool.request().query(`
+      SELECT
+        @@SERVERNAME AS ServerName,
+        DB_NAME() AS DatabaseName,
+        SUSER_SNAME() AS ConnectedLogin,
+        GETDATE() AS ServerDateTime
+    `);
+
+    res.json({
+      success: true,
+      data: result.recordset
+    });
+  } catch (error) {
+    console.error("VeloxHQ test-connection failed:", error.message);
+
+    res.status(500).json({
+      success: false,
+      message: "VeloxHQ connection failed",
+      error: error.message
+    });
+  }
+});
+
+// Stations API
+app.get("/api/stations", requireApiToken, async (req, res) => {
+  try {
+    if (VELOXHQ_API_URL) {
+      const upstream = await forwardToVeloxApi("/api/stations");
+      return res.status(upstream.status).json(upstream.data);
+    }
+
     const pool = await getVeloxPool();
 
     const result = await pool.request().query(`
@@ -149,8 +263,16 @@ app.get("/api/stations", async (req, res) => {
 });
 
 // Cash Transactions API - Date Range, Shift and Station Filters
-app.post("/api/cash-transactions", async (req, res) => {
+app.post("/api/cash-transactions", requireApiToken, async (req, res) => {
   try {
+    if (VELOXHQ_API_URL) {
+      const upstream = await forwardToVeloxApi("/api/cash-transactions", {
+        method: "POST",
+        body: req.body
+      });
+      return res.status(upstream.status).json(upstream.data);
+    }
+
     const { startDate, endDate, shiftNo, storeId } = req.body;
 
     // Validate dates
@@ -311,7 +433,11 @@ app.post("/api/cash-transactions", async (req, res) => {
   }
 });
 
-// Start API server
-app.listen(PORT, () => {
-  console.log(`MSSQL API running at http://localhost:${PORT}`);
-});
+// Start API server when run directly (e.g., `npm start`); export app for Vercel serverless
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`MSSQL API running at http://localhost:${PORT}`);
+  });
+}
+
+module.exports = app;
