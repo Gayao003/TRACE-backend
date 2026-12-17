@@ -14,5 +14,8 @@ router.get("/velox-health", requireAuth, healthController.getVeloxHealth);
 router.get("/test-connection", requireAuth, healthController.testConnection);
 router.get("/stations", requireAuth, stationController.listStations);
 router.post("/cash-transactions", requireAuth, transactionController.generateCashTransactions);
+router.post("/cashless-transactions", requireAuth, transactionController.generateCashlessTransactions);
+router.post("/credit-transactions", requireAuth, transactionController.generateCreditTransactions);
+router.post("/meter-reading", requireAuth, transactionController.generateMeterReading);
 
 module.exports = router;

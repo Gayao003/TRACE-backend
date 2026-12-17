@@ -3,12 +3,44 @@ const { sql, getVeloxPool } = require("../config/database");
 const { forwardToVeloxApi } = require("../utils/veloxProxy");
 const { getDateRange } = require("../utils/dateUtils");
 
+const REPORT_CONFIG = {
+  cash: {
+    endpoint: "/api/cash-transactions",
+    procedure: "dbo.sp_GenerateRadarHQCashTransactions",
+    expandAllShifts: false,
+    includeTxnDate: false
+  },
+  cashless: {
+    endpoint: "/api/cashless-transactions",
+    procedure: "dbo.sp_GenerateRadarHQCashlessTransactions",
+    expandAllShifts: false,
+    includeTxnDate: false
+  },
+  credit: {
+    endpoint: "/api/credit-transactions",
+    procedure: "dbo.sp_GenerateRadarHQCreditSalesTransactions",
+    expandAllShifts: false,
+    includeTxnDate: false
+  },
+  meterReading: {
+    endpoint: "/api/meter-reading",
+    procedure: "dbo.sp_RadarHQMeterReading",
+    expandAllShifts: true,
+    includeTxnDate: true
+  }
+};
+
 /**
- * Read-only cash transaction report queries from VeloxHQ.
+ * Read-only transaction & meter-reading report queries from VeloxHQ.
  */
-async function getCashTransactions({ startDate, endDate, shiftNo, storeId }) {
+async function executeReport(reportType, { startDate, endDate, shiftNo, storeId }) {
+  const cfg = REPORT_CONFIG[reportType];
+  if (!cfg) {
+    throw new Error(`Unknown report type: ${reportType}`);
+  }
+
   if (config.veloxHqApiUrl) {
-    return forwardToVeloxApi("/api/cash-transactions", {
+    return forwardToVeloxApi(cfg.endpoint, {
       method: "POST",
       body: { startDate, endDate, shiftNo, storeId }
     });
@@ -40,10 +72,16 @@ async function getCashTransactions({ startDate, endDate, shiftNo, storeId }) {
   }
 
   const dates = getDateRange(startDate, endDate);
+  const shifts = cfg.expandAllShifts
+    ? (shiftNo === null ? [1, 2, 3] : [shiftNo])
+    : [shiftNo];
+
   const jobs = [];
   for (const date of dates) {
     for (const station of selectedStations) {
-      jobs.push({ date, station });
+      for (const shift of shifts) {
+        jobs.push({ date, station, shift });
+      }
     }
   }
 
@@ -56,14 +94,15 @@ async function getCashTransactions({ startDate, endDate, shiftNo, storeId }) {
       const result = await pool
         .request()
         .input("TxnDate", sql.Date, job.date)
-        .input("ShiftNo", sql.Int, shiftNo)
+        .input("ShiftNo", sql.Int, job.shift)
         .input("StoreID", sql.Int, job.station.StoreID)
-        .execute("dbo.sp_GenerateRadarHQCashTransactions");
+        .execute(cfg.procedure);
 
       const records = result.recordset || [];
       for (const record of records) {
         results.push({
           ...record,
+          ...(cfg.includeTxnDate ? { TxnDate: job.date } : {}),
           StationName: job.station.StoreName,
           StoreCode: job.station.StoreCode
         });
@@ -85,4 +124,9 @@ async function getCashTransactions({ startDate, endDate, shiftNo, storeId }) {
   };
 }
 
-module.exports = { getCashTransactions };
+module.exports = {
+  getCashTransactions: (params) => executeReport("cash", params),
+  getCashlessTransactions: (params) => executeReport("cashless", params),
+  getCreditTransactions: (params) => executeReport("credit", params),
+  getMeterReadings: (params) => executeReport("meterReading", params)
+};
